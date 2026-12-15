@@ -3,8 +3,8 @@
 > **How to use this file:** Every time you start a **new chat** for the next phase, ask the assistant to read `docs/SPEC.md` and `docs/PROGRESS.md` first so zero context is lost.
 
 ## Current Status
-- **Active Phase:** Phase 1 Complete -> Ready for **Phase 2**
-- **Last Updated:** 2026-12-15
+- **Active Phase:** Phase 2 Complete -> Ready for **Phase 3**
+- **Last Updated:** 2026-12-16
 
 ---
 
@@ -23,10 +23,10 @@
 - [x] Implement Redis Pub/Sub + fail-closed state flag Kill Switch (Global & Per-Agent)
 - [x] Verify `<200 ms` fleet halt and fail-closed behavior when Redis is down (`pytest`: 8 passed + live Redis 7 Pub/Sub verified at `10.23 ms`)
 
-### [ ] Phase 2: Policy Engine + Redis Atomic Lua Spend Caps
-- [ ] Implement RBAC/ABAC permission evaluation (allowed actions, max per-tx limit, blocked accounts)
-- [ ] Write `gateway/lua/check_and_spend.lua` for atomic per-tx, rolling window, and fleet-wide caps
-- [ ] Run concurrency test (50+ concurrent agents, 0 overspend)
+### [x] Phase 2: Policy Engine + Redis Atomic Lua Spend Caps
+- [x] Implement RBAC/ABAC permission evaluation (allowed actions, max per-tx limit, blocked accounts) in `gateway/app/policy_engine.py` + `policies/default_policies.json`
+- [x] Write `gateway/lua/check_and_spend.lua` & `gateway/app/spend_limiter.py` for atomic per-tx, rolling window, and fleet-wide caps
+- [x] Run concurrency test (60 concurrent agents against live Redis 7 & `fakeredis`, 0 overspend verified; `pytest`: 15/15 passed)
 
 ### [ ] Phase 3: SHA-256 Audit Ledger + LangGraph Agents
 - [ ] Create PostgreSQL `audit_logs` schema + async hash-chain writer
@@ -48,5 +48,5 @@
 ## Prompt to Copy-Paste in Your Next Chat
 ```text
 Read docs/SPEC.md and docs/PROGRESS.md in my workspace.
-Let's start Phase 2: Policy Engine + Redis Atomic Lua Spend Caps.
+Let's start Phase 3: SHA-256 Audit Ledger + LangGraph Agents.
 ```

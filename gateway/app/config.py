@@ -1,7 +1,13 @@
 """Configuration settings for the AgentGuard Governance Gateway."""
 
 from functools import lru_cache
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_POLICY_FILE = str(_REPO_ROOT / "policies" / "default_policies.json")
+DEFAULT_LUA_SPEND_SCRIPT = str(_REPO_ROOT / "gateway" / "lua" / "check_and_spend.lua")
 
 
 class Settings(BaseSettings):
@@ -25,6 +31,11 @@ class Settings(BaseSettings):
     kill_switch_channel: str = "agentguard:killswitch"
     global_halt_key: str = "agentguard:halted:global"
     agent_halt_key_prefix: str = "agentguard:halted:agent:"
+
+    # Phase 2: Policy Engine & Redis Atomic Spend Caps
+    policy_file_path: str = DEFAULT_POLICY_FILE
+    lua_spend_script_path: str = DEFAULT_LUA_SPEND_SCRIPT
+    spend_key_prefix: str = "agentguard:spend:"
 
     # PostgreSQL (used in Phase 3+)
     database_url: str = "postgresql://agentguard:agentguard@localhost:5432/agentguard"

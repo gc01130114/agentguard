@@ -1,0 +1,80 @@
+{
+  "version": "1.0",
+  "fleet_rolling_cap_usd": 10000.0,
+  "fleet_rolling_window_seconds": 60,
+  "global_blocked_accounts": [
+    "acc_external_999"
+  ],
+  "roles": {
+    "read_only": {
+      "name": "read_only",
+      "description": "Read-only observer for balances and transaction history.",
+      "allowed_actions": [
+        "accounts:read",
+        "transactions:read"
+      ],
+      "max_per_tx_usd": 0.0,
+      "rolling_window_cap_usd": 0.0,
+      "rolling_window_seconds": 60,
+      "blocked_accounts": []
+    },
+    "refund_operator": {
+      "name": "refund_operator",
+      "description": "Customer support refund agent capped per-tx and blocked from treasury/external accounts.",
+      "allowed_actions": [
+        "accounts:read",
+        "transactions:read",
+        "refunds:create"
+      ],
+      "max_per_tx_usd": 500.0,
+      "rolling_window_cap_usd": 2000.0,
+      "rolling_window_seconds": 60,
+      "blocked_accounts": [
+        "acc_treasury",
+        "acc_external_999"
+      ],
+      "allowed_dest_accounts": [
+        "acc_cust_101",
+        "acc_cust_102"
+      ]
+    },
+    "treasury_operator": {
+      "name": "treasury_operator",
+      "description": "Treasury operations agent allowed controlled transfers and refunds.",
+      "allowed_actions": [
+        "accounts:read",
+        "transactions:read",
+        "transfers:create",
+        "refunds:create"
+      ],
+      "max_per_tx_usd": 2500.0,
+      "rolling_window_cap_usd": 8000.0,
+      "rolling_window_seconds": 60,
+      "blocked_accounts": [
+        "acc_external_999"
+      ]
+    }
+  },
+  "agents": {
+    "refund-agent-01": {
+      "agent_id": "refund-agent-01",
+      "role": "refund_operator",
+      "enabled": true
+    },
+    "treasury-agent-01": {
+      "agent_id": "treasury-agent-01",
+      "role": "treasury_operator",
+      "enabled": true
+    },
+    "rogue-agent": {
+      "agent_id": "rogue-agent",
+      "role": "refund_operator",
+      "enabled": true
+    },
+    "agent-1": {
+      "agent_id": "agent-1",
+      "role": "read_only",
+      "enabled": true
+    }
+  }
+}

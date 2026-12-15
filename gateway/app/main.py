@@ -1,4 +1,4 @@
-"""AgentGuard Governance Gateway — Phase 1: Fail-Closed Proxy + Dual Kill Switch."""
+"""AgentGuard Governance Gateway — Fail-Closed Proxy, Kill Switch, Policy Engine & Spend Caps."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import time
 from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from redis import asyncio as aioredis
 
@@ -17,6 +17,22 @@ from gateway.app.kill_switch import (
     KillSwitchManager,
     KillSwitchTriggeredError,
     KillSwitchUnavailableError,
+)
+from gateway.app.policy_engine import (
+    AgentPolicy,
+    PolicyDecision,
+    PolicyDeniedError,
+    PolicyEngine,
+    PolicyEngineError,
+    PolicyEngineUnavailableError,
+    PolicySet,
+    RolePolicy,
+)
+from gateway.app.spend_limiter import (
+    SpendDecision,
+    SpendLimiter,
+    SpendLimiterUnavailableError,
+    SpendLimitExceededError,
 )
 
 logger = logging.getLogger("agentguard.gateway")
@@ -50,17 +66,25 @@ def create_app(
     settings: Optional[Settings] = None,
     redis_client: Optional[aioredis.Redis] = None,
     http_client: Optional[httpx.AsyncClient] = None,
+    policy_engine: Optional[PolicyEngine] = None,
+    spend_limiter: Optional[SpendLimiter] = None,
 ) -> FastAPI:
     """Create and configure the AgentGuard FastAPI application."""
     cfg = settings or get_settings()
     kill_switch = KillSwitchManager(cfg, redis_client=redis_client)
+    policy_mgr = policy_engine or PolicyEngine(cfg)
+    limiter = spend_limiter or SpendLimiter(cfg, redis_client=redis_client)
     owns_http_client = http_client is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = cfg
         app.state.kill_switch = kill_switch
+        app.state.policy_engine = policy_mgr
+        app.state.spend_limiter = limiter
         await kill_switch.start()
+        await policy_mgr.start()
+        await limiter.start()
 
         if http_client is None:
             app.state.http_client = httpx.AsyncClient(
@@ -74,6 +98,7 @@ def create_app(
         try:
             yield
         finally:
+            await limiter.stop()
             await kill_switch.stop()
             if owns_http_client and getattr(app.state, "http_client", None) is not None:
                 await app.state.http_client.aclose()
@@ -81,12 +106,12 @@ def create_app(
     app = FastAPI(
         title="AgentGuard Governance Gateway",
         description="Fail-closed, low-latency safety & governance proxy for autonomous financial agents.",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
     async def enforce_governance(request: Request) -> str:
-        """Fail-closed governance gate executed before forwarding any financial call."""
+        """Fail-closed governance gate: Kill Switch -> RBAC/ABAC Policy -> Redis Lua Spend Caps."""
         agent_id = request.headers.get("X-Agent-ID", "").strip()
         if not agent_id:
             raise HTTPException(
@@ -122,6 +147,77 @@ def create_app(
                 },
             ) from exc
 
+        body_bytes = await request.body()
+        pe: PolicyEngine = request.app.state.policy_engine
+        try:
+            policy_decision: PolicyDecision = await pe.evaluate(
+                agent_id=agent_id,
+                method=request.method,
+                path=request.url.path,
+                body_bytes=body_bytes,
+            )
+        except PolicyEngineUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "decision": "DENY",
+                    "reason": "policy_engine_unavailable",
+                    "message": str(exc),
+                },
+            ) from exc
+        except PolicyDeniedError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "decision": "DENY",
+                    "reason": exc.reason,
+                    "action": exc.action,
+                    "role": exc.role,
+                    "message": exc.message,
+                    **exc.details,
+                },
+            ) from exc
+
+        spend_decision: Optional[SpendDecision] = None
+        if policy_decision.requires_spend_check:
+            sl: SpendLimiter = request.app.state.spend_limiter
+            try:
+                spend_decision = await sl.check_and_spend(
+                    agent_id=agent_id,
+                    amount_cents=policy_decision.amount_cents,
+                    max_per_tx_cents=policy_decision.max_per_tx_cents,
+                    agent_cap_cents=policy_decision.agent_window_cap_cents,
+                    agent_window_seconds=policy_decision.agent_window_seconds,
+                    fleet_cap_cents=policy_decision.fleet_window_cap_cents,
+                    fleet_window_seconds=policy_decision.fleet_window_seconds,
+                )
+            except SpendLimiterUnavailableError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "decision": "DENY",
+                        "reason": "spend_limiter_unavailable",
+                        "message": str(exc),
+                    },
+                ) from exc
+            except SpendLimitExceededError as exc:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "decision": "DENY",
+                        "reason": exc.reason,
+                        "action": policy_decision.action,
+                        "role": policy_decision.role,
+                        "requested_usd": round(exc.requested_cents / 100, 2),
+                        "agent_spent_usd": round(exc.agent_spent_cents / 100, 2),
+                        "fleet_spent_usd": round(exc.fleet_spent_cents / 100, 2),
+                        "cap_usd": round(exc.limit_cents / 100, 2),
+                        "message": exc.message,
+                    },
+                ) from exc
+
+        request.state.policy_decision = policy_decision
+        request.state.spend_decision = spend_decision
         return agent_id
 
     async def _forward_to_mock_bank(
@@ -168,6 +264,16 @@ def create_app(
         response_headers["X-AgentGuard-Agent-ID"] = agent_id
         response_headers["X-AgentGuard-Latency-Ms"] = f"{elapsed_ms:.3f}"
 
+        policy_decision: Optional[PolicyDecision] = getattr(request.state, "policy_decision", None)
+        if policy_decision is not None:
+            response_headers["X-AgentGuard-Role"] = policy_decision.role
+            response_headers["X-AgentGuard-Action"] = policy_decision.action
+
+        spend_decision: Optional[SpendDecision] = getattr(request.state, "spend_decision", None)
+        if spend_decision is not None:
+            response_headers["X-AgentGuard-Fleet-Spent-USD"] = f"{spend_decision.fleet_spent_cents / 100:.2f}"
+            response_headers["X-AgentGuard-Agent-Spent-USD"] = f"{spend_decision.agent_spent_cents / 100:.2f}"
+
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,
@@ -177,14 +283,24 @@ def create_app(
 
     @app.get("/health")
     async def health(request: Request) -> Dict[str, Any]:
-        """Return gateway health and fail-closed kill switch connectivity."""
+        """Return gateway health and fail-closed subsystem readiness."""
         ks: KillSwitchManager = request.app.state.kill_switch
+        pe: PolicyEngine = request.app.state.policy_engine
+        sl: SpendLimiter = request.app.state.spend_limiter
+        policy_ok, policy_err = pe.is_ready()
+        lua_ok, lua_err = sl.is_script_loaded()
+
         try:
             ks_status = await ks.get_status()
+            fail_closed = not (policy_ok and lua_ok)
             return {
-                "status": "ok",
+                "status": "degraded" if fail_closed else "ok",
                 "service": "agentguard-gateway",
-                "fail_closed_blocking": False,
+                "fail_closed_blocking": fail_closed,
+                "policy_engine_ready": policy_ok,
+                "policy_error": policy_err,
+                "spend_limiter_ready": lua_ok,
+                "spend_limiter_error": lua_err,
                 **ks_status,
             }
         except KillSwitchUnavailableError as exc:
@@ -192,6 +308,10 @@ def create_app(
                 "status": "degraded",
                 "service": "agentguard-gateway",
                 "fail_closed_blocking": True,
+                "policy_engine_ready": policy_ok,
+                "policy_error": policy_err,
+                "spend_limiter_ready": lua_ok,
+                "spend_limiter_error": lua_err,
                 "redis_connected": False,
                 "pubsub_connected": False,
                 "detail": str(exc),
@@ -199,11 +319,27 @@ def create_app(
 
     @app.get("/ready")
     async def ready(request: Request) -> Dict[str, Any]:
-        """Readiness probe that returns 503 if Redis fail-closed dependency is down."""
+        """Readiness probe that returns 503 if any fail-closed dependency is down."""
         ks: KillSwitchManager = request.app.state.kill_switch
+        pe: PolicyEngine = request.app.state.policy_engine
+        sl: SpendLimiter = request.app.state.spend_limiter
+
+        policy_ok, policy_err = pe.is_ready()
+        if not policy_ok:
+            raise HTTPException(
+                status_code=503,
+                detail={"ready": False, "reason": "policy_engine_unavailable", "message": policy_err},
+            )
+        lua_ok, lua_err = sl.is_script_loaded()
+        if not lua_ok:
+            raise HTTPException(
+                status_code=503,
+                detail={"ready": False, "reason": "spend_limiter_unavailable", "message": lua_err},
+            )
+
         try:
             status = await ks.get_status()
-            return {"ready": True, **status}
+            return {"ready": True, "policy_engine_ready": True, "spend_limiter_ready": True, **status}
         except KillSwitchUnavailableError as exc:
             raise HTTPException(
                 status_code=503,
@@ -277,6 +413,97 @@ def create_app(
             event = await ks.resume_agent(agent_id=agent_id, actor=body.actor)
             return {"status": "resumed", "event": event}
         except KillSwitchUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # --- Policy & Spend Admin Endpoints ---
+
+    @app.get("/admin/policies")
+    async def get_policies(request: Request) -> Dict[str, Any]:
+        """Return active RBAC/ABAC policy configuration."""
+        pe: PolicyEngine = request.app.state.policy_engine
+        try:
+            return pe.get_policy_summary()
+        except PolicyEngineUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.put("/admin/policies")
+    async def replace_policies(
+        request: Request,
+        payload: PolicySet,
+    ) -> Dict[str, Any]:
+        """Replace active policy catalog atomically."""
+        pe: PolicyEngine = request.app.state.policy_engine
+        updated = await pe.replace_policy_set(payload)
+        return {"status": "updated", "policy_set": updated.model_dump()}
+
+    @app.put("/admin/policies/roles/{role_name}")
+    async def upsert_role_policy(
+        role_name: str,
+        request: Request,
+        payload: RolePolicy,
+    ) -> Dict[str, Any]:
+        """Create or update a role policy."""
+        pe: PolicyEngine = request.app.state.policy_engine
+        role = payload.model_copy(update={"name": role_name})
+        try:
+            saved = await pe.upsert_role_policy(role)
+            return {"status": "updated", "role": saved.model_dump()}
+        except PolicyEngineUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.put("/admin/policies/agents/{agent_id}")
+    async def upsert_agent_policy(
+        agent_id: str,
+        request: Request,
+        payload: AgentPolicy,
+    ) -> Dict[str, Any]:
+        """Create or update an agent policy binding."""
+        pe: PolicyEngine = request.app.state.policy_engine
+        agent = payload.model_copy(update={"agent_id": agent_id})
+        try:
+            saved = await pe.upsert_agent_policy(agent)
+            return {"status": "updated", "agent": saved.model_dump()}
+        except PolicyEngineUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except PolicyEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/admin/policies/reload")
+    async def reload_policies(request: Request) -> Dict[str, Any]:
+        """Reload policies from configured disk path."""
+        pe: PolicyEngine = request.app.state.policy_engine
+        try:
+            loaded = await pe.reload()
+            return {"status": "reloaded", "version": loaded.version, "agent_count": len(loaded.agents)}
+        except PolicyEngineUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/admin/spend/status")
+    async def get_spend_status(
+        request: Request,
+        agent_id: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        """Return live rolling window spend totals for fleet and optional agent."""
+        sl: SpendLimiter = request.app.state.spend_limiter
+        pe: PolicyEngine = request.app.state.policy_engine
+        fleet_window = 60
+        agent_window = 60
+        if pe.is_ready()[0]:
+            summary = pe.get_policy_summary()
+            fleet_window = summary.get("fleet_rolling_window_seconds", 60)
+            if agent_id and agent_id in summary.get("agents", {}):
+                ag = summary["agents"][agent_id]
+                role_name = ag.get("role")
+                role_cfg = summary.get("roles", {}).get(role_name, {})
+                agent_window = ag.get("rolling_window_seconds") or role_cfg.get("rolling_window_seconds", 60)
+
+        try:
+            return await sl.get_spend_status(
+                agent_id=agent_id,
+                agent_window_seconds=agent_window,
+                fleet_window_seconds=fleet_window,
+            )
+        except SpendLimiterUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # --- Protected Financial Proxy Endpoints ---
