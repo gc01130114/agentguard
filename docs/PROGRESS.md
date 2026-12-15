@@ -3,7 +3,7 @@
 > **How to use this file:** Every time you start a **new chat** for the next phase, ask the assistant to read `docs/SPEC.md` and `docs/PROGRESS.md` first so zero context is lost.
 
 ## Current Status
-- **Active Phase:** Phase 0 Complete -> Ready for **Phase 1**
+- **Active Phase:** Phase 1 Complete -> Ready for **Phase 2**
 - **Last Updated:** 2026-12-15
 
 ---
@@ -16,12 +16,12 @@
 - [x] Added `docker-compose.yml` (Redis 7 + PostgreSQL 16)
 - [x] Added `.env.example`, `.gitignore`, and `README.md`
 - [x] Implemented Mock Core Bank FastAPI service (`mock_bank/app.py`)
-- [ ] **User Local Prerequisite (before Phase 1):** Install Docker Desktop (for Redis + PostgreSQL) and create Python `.venv`
+- [x] **User Local Prerequisite (before Phase 1):** Docker Desktop running (Redis 7 + PostgreSQL 16 verified live), Python `.venv` & `.env` ready
 
-### [ ] Phase 1: Governance Gateway + Redis Pub/Sub Kill Switch
-- [ ] Build `gateway/app/main.py` reverse proxy forwarding to Mock Bank
-- [ ] Implement Redis Pub/Sub + fail-closed state flag Kill Switch (Global & Per-Agent)
-- [ ] Verify `<200 ms` fleet halt and fail-closed behavior when Redis is down
+### [x] Phase 1: Governance Gateway + Redis Pub/Sub Kill Switch
+- [x] Build `gateway/app/main.py` reverse proxy forwarding to Mock Bank
+- [x] Implement Redis Pub/Sub + fail-closed state flag Kill Switch (Global & Per-Agent)
+- [x] Verify `<200 ms` fleet halt and fail-closed behavior when Redis is down (`pytest`: 8 passed + live Redis 7 Pub/Sub verified at `10.23 ms`)
 
 ### [ ] Phase 2: Policy Engine + Redis Atomic Lua Spend Caps
 - [ ] Implement RBAC/ABAC permission evaluation (allowed actions, max per-tx limit, blocked accounts)
@@ -48,5 +48,5 @@
 ## Prompt to Copy-Paste in Your Next Chat
 ```text
 Read docs/SPEC.md and docs/PROGRESS.md in my workspace.
-I have completed the Phase 0 setup prerequisites. Let's start Phase 1: Governance Gateway + Redis Pub/Sub Kill Switch.
+Let's start Phase 2: Policy Engine + Redis Atomic Lua Spend Caps.
 ```
